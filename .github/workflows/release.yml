@@ -1,6 +1,8 @@
 name: release
 
 on:
+  push:
+    tags: ['v*']
   release:
     types: [published]
   workflow_dispatch:
@@ -9,7 +11,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: release-${{ github.event_name == 'release' && 'published' || github.sha }}
+  group: release-${{ github.event_name == 'workflow_dispatch' && github.sha || 'published' }}
   cancel-in-progress: false
 
 jobs:
@@ -24,18 +26,18 @@ jobs:
         id: tags
         shell: bash
         env:
-          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          RELEASE_TAG: ${{ github.event.release.tag_name || github.ref_name }}
           PRERELEASE: ${{ github.event.release.prerelease }}
         run: |
           image_base="ghcr.io/${GITHUB_REPOSITORY,,}"
           publish_latest=false
-          if [[ "$GITHUB_EVENT_NAME" == 'release' ]]; then
+          if [[ "$GITHUB_EVENT_NAME" != 'workflow_dispatch' ]]; then
             image_tag="${RELEASE_TAG#v}"
             if [[ ! "$RELEASE_TAG" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9][A-Za-z0-9.-]*)?$ || "${#image_tag}" -gt 128 ]]; then
               echo "::error::Use a version tag such as v2.0.19 or v2.0.19-rc.1."
               exit 1
             fi
-            if [[ "$PRERELEASE" == 'false' && "$image_tag" != *-* ]]; then
+            if [[ "$PRERELEASE" != 'true' && "$image_tag" != *-* ]]; then
               publish_latest=true
             fi
           else
@@ -48,7 +50,7 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
   packages:
-    if: github.event_name == 'release'
+    if: github.event_name != 'workflow_dispatch'
     needs: prepare
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -67,7 +69,7 @@ jobs:
 
       - name: Build release archives
         env:
-          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          RELEASE_TAG: ${{ github.event.release.tag_name || github.ref_name }}
         run: node scripts/pack-release.mjs "$GITHUB_REPOSITORY" "$RELEASE_TAG"
 
       - uses: actions/upload-artifact@v4
@@ -165,8 +167,14 @@ jobs:
           docker buildx imagetools inspect "$REPO:$IMAGE_TAG"
           printf 'Pull with `docker pull %s:%s`\n' "$REPO" "$IMAGE_TAG" >> "$GITHUB_STEP_SUMMARY"
 
-  release-assets:
-    if: github.event_name == 'release'
+      - name: Pull the published Relay image
+        if: matrix.image == 'relay'
+        env:
+          IMAGE: ${{ needs.prepare.outputs.image_base }}/relay:${{ needs.prepare.outputs.image_tag }}
+        run: docker pull "$IMAGE"
+
+  github-release:
+    if: github.event_name != 'workflow_dispatch'
     needs: [packages, docker-manifest]
     permissions:
       contents: write
@@ -177,8 +185,19 @@ jobs:
         with:
           name: release-files
           path: dist-pack
-      - name: Attach archives to the published release
+      - name: Publish GitHub Release and attach archives
+        shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RELEASE_TAG: ${{ github.event.release.tag_name }}
-        run: gh release upload "$RELEASE_TAG" dist-pack/* --repo "$GITHUB_REPOSITORY" --clobber
+          RELEASE_TAG: ${{ github.event.release.tag_name || github.ref_name }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == 'release' ]] || gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" dist-pack/* --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            options=()
+            if [[ "$RELEASE_TAG" == *-* ]]; then
+              options+=(--prerelease)
+            fi
+            gh release create "$RELEASE_TAG" dist-pack/* --repo "$GITHUB_REPOSITORY" \
+              --verify-tag --title "$RELEASE_TAG" --generate-notes "${options[@]}"
+          fi

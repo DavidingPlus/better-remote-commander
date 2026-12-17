@@ -208,11 +208,11 @@ Use either of these paths:
 
 - In **Actions → release → Run workflow**, select the branch or tag to build. The run summary
   shows the pull commands for the `test-<commit>` images.
-- Publish a GitHub Release with a tag such as `v2.0.19`. The workflow pushes `2.0.19` and
-  `latest`, then attaches the install archives to that Release. A prerelease such as
-  `v2.0.19-rc.1` gets its own version tag. For a numbered release, run
-  `node scripts/bump-version.mjs 2.0.19` before tagging to keep the source and package versions
-  in sync.
+- Push a version tag such as `v2.0.19`. The workflow pushes `2.0.19` and `latest`, verifies
+  that the Relay image can be pulled, then creates a GitHub Release with the install archives.
+  You can also publish a Release from GitHub to trigger the same image build. A prerelease such
+  as `v2.0.19-rc.1` gets its own version tag. Before tagging a stable release, run
+  `node scripts/bump-version.mjs 2.0.19` and commit the version changes.
 
 Both paths publish Linux AMD64 and ARM64 images using the fork's `GITHUB_TOKEN`. Test and
 prerelease images keep their own tags. If your GHCR package is private, authenticate the
