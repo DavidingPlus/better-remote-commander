@@ -30,11 +30,10 @@ Docker Compose profiles for VPS / Cloudflare Tunnel / ngrok are in the repositor
 | `BRC_DB` | SQLite file (default `data/relay.sqlite`) |
 
 For a subpath such as `https://brc.example.com/relay`, forward requests under `/relay/` to the
-upstream with that prefix stripped, including the WebSocket upgrade. Forward the exact public
-discovery paths `/.well-known/oauth-authorization-server/relay` and
-`/.well-known/oauth-protected-resource/relay/mcp` to the relay's existing metadata endpoints. See the
-[Nginx example](https://github.com/DavidingPlus/better-remote-commander/blob/master/deploy/nginx-subpath.conf)
-for the mappings. The agent uses the public base URL, and MCP clients use that URL with `/mcp` appended.
+upstream with that prefix stripped, including the WebSocket upgrade. Clients that follow the
+Bearer resource metadata URL and use the appended OpenID Connect discovery URL can discover the
+relay through this single route. The agent uses the public base URL, and MCP clients append `/mcp`.
+See the [Nginx example](https://github.com/DavidingPlus/better-remote-commander/blob/master/deploy/nginx-subpath.conf).
 
 ## Connect clients
 
