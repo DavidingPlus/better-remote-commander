@@ -1,136 +1,91 @@
 name: release
 
 on:
-  workflow_run:
-    workflows: [ci]
-    types: [completed]
-    branches: [main]
+  release:
+    types: [published]
+  workflow_dispatch:
 
 permissions:
-  contents: write
-  packages: write
-  id-token: write
+  contents: read
 
 concurrency:
-  group: release-main
+  group: release-${{ github.event_name == 'release' && 'published' || github.sha }}
   cancel-in-progress: false
-
-env:
-  IMAGE_BASE: ghcr.io/${{ github.repository }}
 
 jobs:
   prepare:
-    if: ${{ github.event.workflow_run.conclusion == 'success' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 10
     outputs:
-      should_release: ${{ steps.gate.outputs.should_release }}
-      version: ${{ steps.version.outputs.version }}
-      tag: ${{ steps.version.outputs.tag }}
-      sha: ${{ steps.bump.outputs.sha }}
+      image_base: ${{ steps.tags.outputs.image_base }}
+      image_tag: ${{ steps.tags.outputs.image_tag }}
+      publish_latest: ${{ steps.tags.outputs.publish_latest }}
     steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event.workflow_run.head_sha }}
-          fetch-depth: 0
-
-      - name: Ensure this is still the latest main commit
-        id: gate
+      - name: Choose image tags
+        id: tags
         shell: bash
         env:
-          RELEASE_SHA: ${{ github.event.workflow_run.head_sha }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          PRERELEASE: ${{ github.event.release.prerelease }}
         run: |
-          git fetch --tags origin
-          remote_sha="$(git ls-remote origin refs/heads/main | cut -f1)"
-          if [[ "$remote_sha" != "$RELEASE_SHA" ]]; then
-            echo "Newer main commit exists; its CI run will release instead."
-            echo "should_release=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          subject="$(git log -1 --pretty=%s)"
-          if [[ "$subject" == "chore(release):"* ]]; then
-            echo "Release-version commit; nothing to publish."
-            echo "should_release=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          echo "should_release=true" >> "$GITHUB_OUTPUT"
-      - name: Calculate next patch version
-        if: steps.gate.outputs.should_release == 'true'
-        id: version
-        shell: bash
-        run: |
-          latest="$(git tag -l 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | head -n1)"
-          if [[ -n "$latest" ]]; then
-            base="${latest#v}"
+          image_base="ghcr.io/${GITHUB_REPOSITORY,,}"
+          publish_latest=false
+          if [[ "$GITHUB_EVENT_NAME" == 'release' ]]; then
+            image_tag="${RELEASE_TAG#v}"
+            if [[ ! "$RELEASE_TAG" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9][A-Za-z0-9.-]*)?$ || "${#image_tag}" -gt 128 ]]; then
+              echo "::error::Use a version tag such as v2.0.19 or v2.0.19-rc.1."
+              exit 1
+            fi
+            if [[ "$PRERELEASE" == 'false' && "$image_tag" != *-* ]]; then
+              publish_latest=true
+            fi
           else
-            base="$(node -p "require('./package.json').version")"
+            image_tag="test-${GITHUB_SHA:0:12}"
           fi
-          IFS=. read -r major minor patch <<< "$base"
-          version="$major.$minor.$((patch + 1))"
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "tag=v$version" >> "$GITHUB_OUTPUT"
-          echo "Next release: v$version"
-
-      - name: Bump version, commit and tag
-        if: steps.gate.outputs.should_release == 'true'
-        id: bump
-        env:
-          VERSION: ${{ steps.version.outputs.version }}
-          TAG: ${{ steps.version.outputs.tag }}
-        run: |
-          node scripts/bump-version.mjs "$VERSION"
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add package.json packages/shared/package.json packages/agent/package.json packages/relay/package.json packages/agent/src/cli.ts packages/relay/src/app.ts
-          git commit -m "chore(release): $TAG [skip ci]"
-          git tag -a "$TAG" -m "Release $TAG"
-          git push origin HEAD:main
-          git push origin "$TAG"
-          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          {
+            echo "image_base=$image_base"
+            echo "image_tag=$image_tag"
+            echo "publish_latest=$publish_latest"
+          } >> "$GITHUB_OUTPUT"
 
   packages:
+    if: github.event_name == 'release'
     needs: prepare
-    if: needs.prepare.outputs.should_release == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ needs.prepare.outputs.sha }}
+          persist-credentials: false
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 24
           cache: pnpm
-          registry-url: https://registry.npmjs.org
       - run: pnpm install --frozen-lockfile
       - run: pnpm build
       - run: pnpm test:unit
 
-      - name: Publish to npm
-        run: pnpm -r --filter "./packages/*" publish --access public --no-git-checks
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-          NPM_CONFIG_PROVENANCE: 'true'
       - name: Build release archives
-        run: node scripts/pack-release.mjs ${{ github.repository }} ${{ needs.prepare.outputs.tag }}
-
-      - name: Bundle install scripts
-        run: |
-          mkdir -p dist-pack
-          cp install.sh install.ps1 dist-pack/ 2>/dev/null || true
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: node scripts/pack-release.mjs "$GITHUB_REPOSITORY" "$RELEASE_TAG"
 
       - uses: actions/upload-artifact@v4
         with:
           name: release-files
           path: dist-pack/*
+          if-no-files-found: error
+          overwrite: true
 
-  # Each image is built natively per platform (no QEMU emulation: emulated arm64 builds of
-  # Node crashed with "Illegal instruction" and hung the job), pushed by digest, then merged
-  # into one multi-arch tag by docker-manifest.
+  # Build each architecture natively. QEMU caused Node failures in arm64 builds.
   docker:
-    needs: prepare
-    if: needs.prepare.outputs.should_release == 'true'
+    needs: [prepare, packages]
+    if: >-
+      ${{ !cancelled() && needs.prepare.result == 'success' &&
+          (github.event_name == 'workflow_dispatch' || needs.packages.result == 'success') }}
+    permissions:
+      contents: read
+      packages: write
     strategy:
       fail-fast: false
       matrix:
@@ -141,7 +96,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ needs.prepare.outputs.sha }}
+          persist-credentials: false
       - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
         with:
@@ -154,7 +109,8 @@ jobs:
           context: .
           file: packages/${{ matrix.image }}/Dockerfile
           platforms: linux/${{ matrix.platform }}
-          outputs: type=image,name=${{ env.IMAGE_BASE }}/${{ matrix.image }},push-by-digest=true,name-canonical=true,push=true
+          labels: org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+          outputs: type=image,name=${{ needs.prepare.outputs.image_base }}/${{ matrix.image }},push-by-digest=true,name-canonical=true,push=true
       - name: Export digest
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
@@ -166,11 +122,12 @@ jobs:
           name: digests-${{ matrix.image }}-${{ matrix.platform }}
           path: /tmp/digests/*
           if-no-files-found: error
-          retention-days: 1
+          overwrite: true
 
   docker-manifest:
     needs: [prepare, docker]
-    if: needs.prepare.outputs.should_release == 'true'
+    permissions:
+      packages: write
     runs-on: ubuntu-latest
     timeout-minutes: 10
     strategy:
@@ -188,55 +145,40 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Create multi-arch tags
+      - name: Publish multi-architecture image tags
+        shell: bash
         working-directory: /tmp/digests
         env:
-          REPO: ${{ env.IMAGE_BASE }}/${{ matrix.image }}
-          VERSION: ${{ needs.prepare.outputs.version }}
+          REPO: ${{ needs.prepare.outputs.image_base }}/${{ matrix.image }}
+          IMAGE_TAG: ${{ needs.prepare.outputs.image_tag }}
+          PUBLISH_LATEST: ${{ needs.prepare.outputs.publish_latest }}
         run: |
-          docker buildx imagetools create -t "$REPO:latest" -t "$REPO:$VERSION" $(printf "$REPO@sha256:%s " *)
-          docker buildx imagetools inspect "$REPO:$VERSION"
+          tags=(-t "$REPO:$IMAGE_TAG")
+          if [[ "$PUBLISH_LATEST" == 'true' ]]; then
+            tags+=(-t "$REPO:latest")
+          fi
+          digests=()
+          for digest in *; do
+            digests+=("$REPO@sha256:$digest")
+          done
+          docker buildx imagetools create "${tags[@]}" "${digests[@]}"
+          docker buildx imagetools inspect "$REPO:$IMAGE_TAG"
+          printf 'Pull with `docker pull %s:%s`\n' "$REPO" "$IMAGE_TAG" >> "$GITHUB_STEP_SUMMARY"
 
-  github-release:
-    needs: [prepare, packages, docker-manifest]
-    if: needs.prepare.outputs.should_release == 'true'
+  release-assets:
+    if: github.event_name == 'release'
+    needs: [packages, docker-manifest]
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.prepare.outputs.sha }}
-
       - uses: actions/download-artifact@v4
         with:
           name: release-files
           path: dist-pack
-
-      - name: Release notes
+      - name: Attach archives to the published release
         env:
-          VERSION: ${{ needs.prepare.outputs.version }}
-        run: |
-          {
-            if [[ -f "docs/releases/v$VERSION.md" ]]; then
-              cat "docs/releases/v$VERSION.md"
-              echo
-            fi
-            echo "## Install"
-            echo '```'
-            echo "npm i -g brc-agent"
-            echo "npm i -g brc-relay"
-            echo
-            echo "# or Docker"
-            echo "docker pull ${IMAGE_BASE}/relay:$VERSION"
-            echo "docker pull ${IMAGE_BASE}/agent:$VERSION"
-            echo '```'
-            echo "Release archives include brc-shared, brc-agent, brc-relay, and install scripts."
-          } > notes.md
-
-      - uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ needs.prepare.outputs.tag }}
-          files: dist-pack/*
-          body_path: notes.md
-          generate_release_notes: true
-          make_latest: true
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: gh release upload "$RELEASE_TAG" dist-pack/* --repo "$GITHUB_REPOSITORY" --clobber

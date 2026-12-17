@@ -135,14 +135,16 @@ Plugins run with your user account's permissions; BRC's `allowedDirectories` do 
 
 **Docker (recommended)**
 ```bash
-git clone https://github.com/shahidx0x/better-remote-commander.git && cd better-remote-commander
+git clone https://github.com/DavidingPlus/better-remote-commander.git && cd better-remote-commander
 cp .env.example .env        # set PUBLIC_URL, BRC_ADMIN_PASSWORD, BRC_SESSION_SECRET
 docker compose --profile cloud up -d                            # VPS with your domain (Caddy, auto-TLS)
 docker compose --profile tunnel --profile cloudflare up -d      # your PC via Cloudflare Tunnel
 docker compose --profile tunnel --profile ngrok up -d           # your PC via a static ngrok domain
 docker compose --profile local up -d                            # localhost only (testing)
 ```
-Images are published to `ghcr.io/shahidx0x/better-remote-commander/relay` and `/agent`.
+This fork publishes `relay` and `agent` under `ghcr.io/davidingplus/better-remote-commander`.
+Compose defaults to the fork's Relay image. Set `RELAY_TAG` in `.env` to pin a version or test
+image, and use `RELAY_IMAGE` to select another repository's Relay image.
 
 **Without Docker**
 ```ash
@@ -187,7 +189,7 @@ brc-agent --relay https://rdp.example.com --name "My PC"
 The agent prints a pairing code and opens `https://rdp.example.com/device/verify`; sign in and approve.
 Then make it start at login: `brc-agent --install-service`.
 
-Docker agent (Linux servers): `docker run -d -v brc-agent:/home/rdp/.brc -e BRC_RELAY=https://rdp.example.com -e BRC_NAME=srv1 ghcr.io/shahidx0x/better-remote-commander/agent`
+Docker agent (Linux servers): `docker run -d -v brc-agent:/home/rdp/.brc -e BRC_RELAY=https://rdp.example.com -e BRC_NAME=srv1 ghcr.io/davidingplus/better-remote-commander/agent`
 
 **Android phone** (branch `feat/android-agent`): build the APK from `apps/android-agent`, install it, enter your relay
 URL and approve the pairing. Full guide, tool list and permissions: [docs/android-agent.md](docs/android-agent.md).
@@ -198,6 +200,31 @@ URL and approve the pairing. Full guide, tool list and permissions: [docs/androi
 - **ChatGPT (MCP)**: Settings → Connectors → add `https://rdp.example.com/mcp`.
 
 Useful URLs on your relay: `/admin` (devices, audit), `/device/verify` (pairing), `/auth/clients`, `/health`.
+
+## Publish Docker images from this fork
+
+Push the workflow to the fork's default branch and enable GitHub Actions on the fork if needed.
+Use either of these paths:
+
+- In **Actions → release → Run workflow**, select the branch or tag to build. The run summary
+  shows the pull commands for the `test-<commit>` images.
+- Publish a GitHub Release with a tag such as `v2.0.19`. The workflow pushes `2.0.19` and
+  `latest`, then attaches the install archives to that Release. A prerelease such as
+  `v2.0.19-rc.1` gets its own version tag. For a numbered release, run
+  `node scripts/bump-version.mjs 2.0.19` before tagging to keep the source and package versions
+  in sync.
+
+Both paths publish Linux AMD64 and ARM64 images using the fork's `GITHUB_TOKEN`. Test and
+prerelease images keep their own tags. If your GHCR package is private, authenticate the
+server before pulling. [GitHub Container Registry authentication](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry#authenticating-to-the-container-registry)
+
+For the `local` Compose profile, set `RELAY_TAG` to the published tag in the server's `.env`
+and update the Relay:
+
+```bash
+docker compose --profile local pull relay
+docker compose --profile local up -d relay
+```
 
 ## Build from source
 ```bash
