@@ -3,6 +3,7 @@ import { randomBytes } from 'node:crypto';
 import { applyLegacyEnv } from 'brc-shared';
 applyLegacyEnv();
 import { buildRelay, loadConfig } from './app.js';
+import { createPublicUrls } from './public-urls.js';
 
 const cfg = loadConfig();
 if (!cfg.adminPassword) { console.error('BRC_ADMIN_PASSWORD is required'); process.exit(2); }
@@ -19,7 +20,8 @@ const log = (level: string, msg: string) => {
 const relay = buildRelay(cfg, log);
 relay.http.listen(cfg.port, cfg.host, () => {
   log('info', `brc-relay ${cfg.relayVersion} listening on ${cfg.host}:${cfg.port}`);
-  log('info', `public URL ${cfg.publicUrl}  MCP: ${cfg.publicUrl}/mcp  pair: ${cfg.publicUrl}/device/verify`);
+  const urls = createPublicUrls(cfg.publicUrl);
+  log('info', `public URL ${urls.base}  MCP: ${urls.absolute('/mcp')}  pair: ${urls.absolute('/device/verify')}`);
 });
 
 const stop = async () => { log('info', 'shutting down'); await relay.close(); process.exit(0); };

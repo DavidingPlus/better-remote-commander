@@ -17,6 +17,7 @@ import {
 } from 'brc-shared';
 import type { DeviceHub, PluginAdminOutcome } from '../device-hub.js';
 import type { SqliteStore, PluginRequestRow } from '../store/sqlite.js';
+import type { PublicPath } from '../public-urls.js';
 import type { Sessions } from '../auth/sessions.js';
 import { buildDefinition, type RegistryClient, type RegistryEntry, type InputKind } from './registry.js';
 import * as pages from '../pages/html.js';
@@ -24,6 +25,7 @@ import * as pp from '../pages/plugins.js';
 
 export interface PluginRouteDeps {
   app: Express;
+  publicPath: PublicPath;
   hub: DeviceHub;
   store: SqliteStore;
   sessions: Sessions;
@@ -74,7 +76,7 @@ export function registryValues(b: Body): Record<InputKind, Record<string, string
 }
 
 export function registerPluginRoutes(d: PluginRouteDeps) {
-  const { app, hub, store, sessions, registry, requireLogin, log } = d;
+  const { app, publicPath, hub, store, sessions, registry, requireLogin, log } = d;
   hub.onPlugins = (deviceId, plugins) => { try { store.saveDevicePlugins(deviceId, plugins); } catch (e) { log('warn', `saving plugin list failed: ${errMsg(e)}`); } };
 
   const userOf = (req: Request) => sessions.userId(req)!;
@@ -82,7 +84,7 @@ export function registerPluginRoutes(d: PluginRouteDeps) {
   const requireCsrf = (req: Request, res: Response, next: NextFunction) => {
     if (req.get('sec-fetch-site') === 'cross-site' || !sessions.verifyCsrf(req, (req.body as Body | undefined)?.csrf)) {
       log('warn', `admin: CSRF check failed for ${req.path} from ${req.ip}`);
-      res.status(403).type('html').send(pages.messagePage('Forbidden', 'The form has expired or did not come from this relay. Reload the page and try again.', false));
+      res.status(403).type('html').send(pages.messagePage(publicPath, 'Forbidden', 'The form has expired or did not come from this relay. Reload the page and try again.', false));
       return;
     }
     next();
@@ -118,7 +120,7 @@ export function registerPluginRoutes(d: PluginRouteDeps) {
     });
     const requests = store.listPluginRequests(userId, { limit: 20 });
     const shown = [...requests.filter((r) => r.status === 'pending'), ...requests.filter((r) => r.status !== 'pending').slice(0, 5)];
-    return pp.pluginStyles + pp.requestsSection(shown, new Map(devices.map((x) => [x.device_id, x.name])), csrf) + pp.pluginsSection(views, csrf);
+    return pp.pluginStyles + pp.requestsSection(publicPath, shown, new Map(devices.map((x) => [x.device_id, x.name])), csrf) + pp.pluginsSection(publicPath, views, csrf);
   }
 
   function flash(req: Request): string {
@@ -127,7 +129,7 @@ export function registerPluginRoutes(d: PluginRouteDeps) {
   }
 
   const back = (res: Response, deviceId: string | null, msg: string, ok: boolean) =>
-    res.redirect(`/admin?pmsg=${encodeURIComponent(msg.slice(0, 300))}&pok=${ok ? 1 : 0}${deviceId ? `#plugins-${encodeURIComponent(deviceId)}` : '#plugins'}`);
+    res.redirect(publicPath(`/admin?pmsg=${encodeURIComponent(msg.slice(0, 300))}&pok=${ok ? 1 : 0}${deviceId ? `#plugins-${encodeURIComponent(deviceId)}` : '#plugins'}`));
 
   /* ---------- marketplace ---------- */
   app.get('/admin/marketplace', requireLogin, async (req, res) => {
@@ -145,7 +147,7 @@ export function registerPluginRoutes(d: PluginRouteDeps) {
     } catch (e) {
       error = `Registry search failed: ${errMsg(e)}`;
     }
-    res.type('html').send(pp.marketplacePage({ q, entries, nextCursor, error, registrySource: registry.source, devices: targetDevices(userId), selectedDevice: device, csrf: sessions.csrfToken(req) }));
+    res.type('html').send(pp.marketplacePage(publicPath, { q, entries, nextCursor, error, registrySource: registry.source, devices: targetDevices(userId), selectedDevice: device, csrf: sessions.csrfToken(req) }));
   });
 
   app.get('/admin/marketplace/install', requireLogin, async (req, res) => {
@@ -156,31 +158,31 @@ export function registerPluginRoutes(d: PluginRouteDeps) {
     let error: string | undefined;
     try { entry = await registry.get(name); } catch (e) { error = `Registry lookup failed: ${errMsg(e)}`; }
     if (!entry && !error) error = 'Server not found in the MCP Registry.';
-    res.status(entry ? 200 : 404).type('html').send(pp.installPage({ csrf: sessions.csrfToken(req), devices: targetDevices(userId), selectedDevice: device, entry: entry ?? undefined, error }));
+    res.status(entry ? 200 : 404).type('html').send(pp.installPage(publicPath, { csrf: sessions.csrfToken(req), devices: targetDevices(userId), selectedDevice: device, entry: entry ?? undefined, error }));
   });
 
   /* ---------- AI requests ---------- */
   app.get('/admin/plugins/request', requireLogin, async (req, res) => {
     const userId = userOf(req);
     const r = store.getPluginRequest(typeof req.query.id === 'string' ? req.query.id : '');
-    if (!r || r.user_id !== userId) return res.status(404).type('html').send(pages.messagePage('Not found', 'Unknown plugin request.', false));
-    if (r.status !== 'pending') return res.status(409).type('html').send(pages.messagePage('Already decided', `This request is ${r.status}.`, false));
+    if (!r || r.user_id !== userId) return res.status(404).type('html').send(pages.messagePage(publicPath, 'Not found', 'Unknown plugin request.', false));
+    if (r.status !== 'pending') return res.status(409).type('html').send(pages.messagePage(publicPath, 'Already decided', `This request is ${r.status}.`, false));
     const base = { csrf: sessions.csrfToken(req), devices: targetDevices(userId), selectedDevice: r.device_id ?? undefined, request: r };
     if (r.registry_name) {
       let entry: RegistryEntry | null = null;
       let error: string | undefined;
       try { entry = await registry.get(r.registry_name); } catch (e) { error = `Registry lookup failed: ${errMsg(e)}`; }
       if (!entry && !error) error = `${r.registry_name} is no longer in the MCP Registry.`;
-      return res.type('html').send(pp.installPage({ ...base, entry: entry ?? undefined, error }));
+      return res.type('html').send(pp.installPage(publicPath, { ...base, entry: entry ?? undefined, error }));
     }
-    res.type('html').send(pp.installPage({ ...base, custom: { type: r.custom_type ?? 'npm', spec: r.custom_spec ?? '', pluginId: r.plugin_id ?? undefined } }));
+    res.type('html').send(pp.installPage(publicPath, { ...base, custom: { type: r.custom_type ?? 'npm', spec: r.custom_spec ?? '', pluginId: r.plugin_id ?? undefined } }));
   });
 
   app.post('/admin/plugins/request/reject', requireLogin, requireCsrf, (req, res) => {
     const userId = userOf(req);
     const id = one(req.body as Body, 'id');
     const r = store.getPluginRequest(id);
-    if (!r || r.user_id !== userId) return res.status(404).type('html').send(pages.messagePage('Not found', 'Unknown plugin request.', false));
+    if (!r || r.user_id !== userId) return res.status(404).type('html').send(pages.messagePage(publicPath, 'Not found', 'Unknown plugin request.', false));
     const ok = store.setPluginRequestStatus(id, 'rejected', 'rejected by owner', ['pending']);
     if (ok) {
       audit(userId, r.device_id, `plugin.reject(${(r.plugin_id ?? r.registry_name ?? r.custom_type ?? '?').slice(0, 60)})`, true, 0, null, id);
@@ -193,7 +195,7 @@ export function registerPluginRoutes(d: PluginRouteDeps) {
   app.post('/admin/plugins/install', requireLogin, requireCsrf, async (req, res) => {
     const userId = userOf(req);
     const b = req.body as Body;
-    const fail = (status: number, msg: string) => res.status(status).type('html').send(pp.installResultPage('Not installed', [], `${msg} Go back to correct it.`));
+    const fail = (status: number, msg: string) => res.status(status).type('html').send(pp.installResultPage(publicPath, 'Not installed', [], `${msg} Go back to correct it.`));
 
     let request: PluginRequestRow | undefined;
     const requestId = one(b, 'request_id');
@@ -263,7 +265,7 @@ export function registerPluginRoutes(d: PluginRouteDeps) {
       p.then((o) => ({ device: t.name, ok: o.ok, message: o.ok ? `installed${o.plugin?.status && o.plugin.status !== 'installed' ? ` (${o.plugin.status})` : ''}` : o.error ?? 'failed' })),
       new Promise<pp.InstallOutcomeView>((r) => { const tm = setTimeout(() => r({ device: t.name, ok: true, message: 'install is still running on the device; its status in /admin will update' }), INSTALL_PAGE_WAIT_MS); tm.unref?.(); }),
     ])));
-    res.type('html').send(pp.installResultPage(`${definition.name} (${definition.id})`, waited));
+    res.type('html').send(pp.installResultPage(publicPath, `${definition.name} (${definition.id})`, waited));
   });
 
   /* ---------- enable / disable / remove / refresh ---------- */

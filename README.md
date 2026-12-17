@@ -151,6 +151,33 @@ PUBLIC_URL=https://rdp.example.com BRC_ADMIN_PASSWORD=... BRC_SESSION_SECRET=...
 ```
 Put it behind any HTTPS reverse proxy (Caddy, nginx, Cloudflare Tunnel) that forwards WebSockets, and set `TRUST_PROXY=true`.
 
+#### Deploy under a URL subpath
+
+Set `PUBLIC_URL=https://mcp.davidingplus.cn/better-remote-commander` and run the relay on a local
+port behind your Nginx HTTPS site. Set `TRUST_PROXY=loopback` when Nginx connects to the relay
+over loopback. For a containerized relay, set it to the proxy IP or subnet as seen by the relay.
+Use the routes in the [Nginx example](deploy/nginx-subpath.conf).
+
+- Open the [admin dashboard](https://mcp.davidingplus.cn/better-remote-commander/admin).
+- Pass `https://mcp.davidingplus.cn/better-remote-commander` to the agent's `--relay` option.
+- Use `https://mcp.davidingplus.cn/better-remote-commander/mcp` as the MCP connector URL.
+
+Nginx strips `/better-remote-commander` before forwarding requests, including the WebSocket upgrade
+to the relay's `/ws`. It also forwards two exact paths outside the deployment prefix on the public host:
+
+| Public discovery path | Relay path |
+|---|---|
+| `/.well-known/oauth-authorization-server/better-remote-commander` | `/.well-known/oauth-authorization-server` |
+| `/.well-known/oauth-protected-resource/better-remote-commander/mcp` | `/.well-known/oauth-protected-resource/mcp` |
+
+The first path follows [RFC 8414](https://www.rfc-editor.org/rfc/rfc8414.html#section-3.1)
+for the issuer. The second follows [RFC 9728](https://www.rfc-editor.org/rfc/rfc9728.html#section-3.1)
+for the MCP resource and appears in its `WWW-Authenticate` header.
+
+The relay scopes the browser session cookie to the deployment path. Each mount uses its own cookie
+name. Set a separate `BRC_SESSION_SECRET` for each relay. When moving an existing deployment to a
+subpath, sign in again and update the URLs configured in agents and MCP clients.
+
 ### 2. Agent (on every machine you want to control)
 
 ```ash

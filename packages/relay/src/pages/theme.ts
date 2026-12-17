@@ -95,11 +95,11 @@ const NAV: { heading: string; items: { href: string; label: string; icon: IconNa
   ] },
 ];
 
-export function sidebar(title: string): string {
+export function sidebar(title: string, href: (path: string) => string): string {
   const skillsOn = process.env.BRC_SKILLS === '1';
   const menu = NAV.map((g) => `<div class="nav-head">${g.heading}</div>` + g.items.filter((i) => !i.skills || skillsOn).map((i) => {
     const on = i.titles.includes(title);
-    return `<a class="nav-link${on ? ' active' : ''}" href="${i.href}"${on ? ' aria-current="page"' : ''}>${svg(i.icon)}${i.label}</a>`;
+    return `<a class="nav-link${on ? ' active' : ''}" href="${href(i.href)}"${on ? ' aria-current="page"' : ''}>${svg(i.icon)}${i.label}</a>`;
   }).join('')).join('');
   return `<aside class="sidebar"><div class="logo"><span class="logo-mark" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="4" width="8" height="8" rx="2"/><rect x="13" y="4" width="7.5" height="7.5" rx="2"/><rect x="3.5" y="13" width="8" height="7.5" rx="2"/><path d="m14 17 2 2 4-5"/></svg></span><div><strong>Better Remote Commander</strong><small>BRC RELAY</small></div></div><nav class="nav" aria-label="Admin navigation">${menu}</nav></aside>`;
 }

@@ -1,30 +1,39 @@
 /**
  * Minimal signed-cookie sessions for the relay's browser pages (login, consent, device verify, admin).
- * Cookie: brc_session=<userId>.<exp>.<hmac>
+ * Cookie value: <userId>.<exp>.<hmac>
  */
-import { createHmac, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import type { Request, Response } from 'express';
 
 const COOKIE = 'brc_session';
 const TTL_MS = 12 * 3_600_000;
 
 export class Sessions {
-  constructor(private readonly secret: string, private readonly secure: boolean) {}
+  private readonly cookieName: string;
+  private readonly cookiePath: string;
+
+  constructor(private readonly secret: string, private readonly secure: boolean, prefix = '') {
+    this.cookiePath = prefix || '/';
+    // A root cookie is also sent to subpaths. Use a distinct name and signature for each mount.
+    this.cookieName = prefix ? `${COOKIE}_${createHash('sha256').update(prefix).digest('hex').slice(0, 32)}` : COOKIE;
+  }
 
   private sign(payload: string): string {
-    return createHmac('sha256', this.secret).update(payload).digest('base64url');
+    const hmac = createHmac('sha256', this.secret);
+    if (this.cookieName !== COOKIE) hmac.update(`${this.cookieName}:`);
+    return hmac.update(payload).digest('base64url');
   }
 
   issue(res: Response, userId: string): void {
     const exp = Date.now() + TTL_MS;
     const payload = `${userId}.${exp}`;
-    res.cookie(COOKIE, `${payload}.${this.sign(payload)}`, {
-      httpOnly: true, sameSite: 'lax', secure: this.secure, maxAge: TTL_MS, path: '/',
+    res.cookie(this.cookieName, `${payload}.${this.sign(payload)}`, {
+      httpOnly: true, sameSite: 'lax', secure: this.secure, maxAge: TTL_MS, path: this.cookiePath,
     });
   }
 
   clear(res: Response): void {
-    res.clearCookie(COOKIE, { path: '/' });
+    res.clearCookie(this.cookieName, { path: this.cookiePath, httpOnly: true, sameSite: 'lax', secure: this.secure });
   }
 
   /**
@@ -32,7 +41,7 @@ export class Sessions {
    * Rendered as a hidden `csrf` field in admin forms and checked by verifyCsrf().
    */
   csrfToken(req: Request): string {
-    const raw = (req.cookies?.[COOKIE] as string | undefined) ?? '';
+    const raw = (req.cookies?.[this.cookieName] as string | undefined) ?? '';
     return raw ? this.sign(`csrf:${raw}`) : '';
   }
 
@@ -44,7 +53,7 @@ export class Sessions {
   }
 
   userId(req: Request): string | null {
-    const raw = req.cookies?.[COOKIE] as string | undefined;
+    const raw = req.cookies?.[this.cookieName] as string | undefined;
     if (!raw) return null;
     const [userId, exp, sig] = raw.split('.');
     if (!userId || !exp || !sig) return null;

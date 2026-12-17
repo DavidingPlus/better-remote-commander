@@ -3,6 +3,7 @@
  * after the relay's client registry was reset, or do not implement DCR.
  * Never register a redirect URI from an unauthenticated /authorize request.
  */
+import type { PublicUrls } from '../public-urls.js';
 import type { SqliteStore } from '../store/sqlite.js';
 
 export interface ClientRecoveryInput {
@@ -36,12 +37,11 @@ export function validateRedirectUri(value: string): string {
   return redirectUri; // Exact bytes matter to the OAuth redirect check.
 }
 
-export function parseAuthorizeRequest(raw: string, publicUrl: string): ClientRecoveryInput {
+export function parseAuthorizeRequest(raw: string, urls: PublicUrls): ClientRecoveryInput {
   if (raw.length > 8192) throw new Error('Authorization link is too long');
   let url: URL;
   try { url = new URL(raw); } catch { throw new Error('Paste a complete authorization URL'); }
-  const issuer = new URL(publicUrl);
-  const expected = new URL('/authorize', issuer);
+  const expected = new URL(urls.absolute('/authorize'));
   if (url.origin !== expected.origin || url.pathname !== expected.pathname || url.username || url.password || url.hash)
     throw new Error('This is not an authorization URL for your BRC relay');
   if (onlyOne(url.searchParams, 'response_type') !== 'code') throw new Error('Only OAuth authorization code requests are supported');
@@ -51,7 +51,7 @@ export function parseAuthorizeRequest(raw: string, publicUrl: string): ClientRec
   if (!/^[A-Za-z0-9_-]{43,128}$/.test(onlyOne(url.searchParams, 'code_challenge')))
     throw new Error('A valid PKCE code challenge is required');
   const resources = url.searchParams.getAll('resource');
-  if (resources.length > 1 || (resources.length && resources[0] !== new URL('/mcp', issuer).toString()))
+  if (resources.length > 1 || (resources.length && resources[0] !== urls.absolute('/mcp')))
     throw new Error('The OAuth resource does not match this relay');
   return { clientId, redirectUri, authorizeUrl: url.toString() };
 }

@@ -3,12 +3,14 @@ import assert from 'node:assert/strict';
 import path from 'node:path';
 import os from 'node:os';
 import { mkdtempSync, rmSync } from 'node:fs';
+import { createPublicUrls } from '../dist/public-urls.js';
 import { buildRelay } from '../dist/app.js';
 import { layout, loginPage, consentPage, deviceVerifyPage, deviceApprovePage, messagePage, homePage, clientsPage, oauthClientRecoveryPage } from '../dist/pages/html.js';
 import { adminPage, apiKeysPage, connectionLinksPage } from '../dist/pages/admin.js';
 import { skillsPage } from '../dist/pages/skills.js';
 import { marketplacePage, installResultPage } from '../dist/pages/plugins.js';
 
+const urls = createPublicUrls('https://relay.example');
 const XSS = '<script>alert(1)</script>';
 const ESCAPED = '&lt;script&gt;alert(1)&lt;/script&gt;';
 const now = Date.now();
@@ -24,7 +26,7 @@ function commonChecks(name, html) {
 }
 
 test('shell has sidebar navigation, active item, skip link and responsive CSS', () => {
-  const html = layout('API keys', '<span id="needle">x</span>');
+  const html = layout(urls.path, 'API keys', '<span id="needle">x</span>');
   assert.match(html, /<nav class="nav" aria-label="Admin navigation">/);
   assert.match(html, /href="\/auth\/apikeys" aria-current="page"/);
   assert.match(html, /class="skip"/);
@@ -34,13 +36,13 @@ test('shell has sidebar navigation, active item, skip link and responsive CSS', 
   assert.match(html, /id="needle"/);
   for (const href of ['/admin"', '/admin#devices', '/admin#activity', '/device/verify', '/admin/marketplace', '/auth/links', '/auth/clients', '/auth/apikeys']) assert.ok(html.includes(`href="${href.replace(/"$/, '')}`), href);
   commonChecks('layout', html);
-  const auth = loginPage('/');
+  const auth = loginPage(urls.path, '/');
   assert.match(auth, /class="auth-card"/);
   assert.doesNotMatch(auth, /<aside/);
 });
 
 test('auth pages keep fields and escape hostile values', () => {
-  const login = loginPage('/admin?x=1&y="2"', XSS);
+  const login = loginPage(urls.path, '/admin?x=1&y="2"', XSS);
   assert.match(login, /action="\/auth\/login"/);
   assert.match(login, /name="username"/);
   assert.match(login, /name="password" type="password"/);
@@ -48,23 +50,23 @@ test('auth pages keep fields and escape hostile values', () => {
   assert.ok(login.includes(ESCAPED) && !login.includes(XSS));
   assert.match(login, /<label for="login-user">/);
 
-  const consent = consentPage('pend"1', XSS, 'https://app.example/cb', ['mcp:tools']);
+  const consent = consentPage(urls.path, 'pend"1', XSS, 'https://app.example/cb', ['mcp:tools']);
   assert.match(consent, /name="pending" value="pend&quot;1"/);
   assert.match(consent, /name="decision" value="deny"/);
   assert.match(consent, /name="decision" value="allow"/);
   assert.ok(consent.includes(ESCAPED) && !consent.includes(XSS));
 
-  const verify = deviceVerifyPage('ABCD-1234', 'Expired');
+  const verify = deviceVerifyPage(urls.path, 'ABCD-1234', 'Expired');
   assert.match(verify, /action="\/device\/verify"/);
   assert.match(verify, /name="user_code" value="ABCD-1234"/);
-  const approve = deviceApprovePage('ABCD-1234', XSS);
+  const approve = deviceApprovePage(urls.path, 'ABCD-1234', XSS);
   assert.match(approve, /action="\/device\/approve"/);
   assert.match(approve, /name="user_code" value="ABCD-1234"/);
   assert.ok(approve.includes(ESCAPED) && !approve.includes(XSS));
 
-  const msg = messagePage(XSS, XSS, false);
+  const msg = messagePage(urls.path, XSS, XSS, false);
   assert.ok(msg.includes(ESCAPED) && !msg.includes(XSS));
-  const rec = oauthClientRecoveryPage(XSS, 'https://evil.example/cb?x=<b>', '/auth/clients?authorization_url=a&b', true);
+  const rec = oauthClientRecoveryPage(urls.path, XSS, 'https://evil.example/cb?x=<b>', '/auth/clients?authorization_url=a&b', true);
   assert.ok(!rec.includes(XSS) && !rec.includes('<b>'));
   assert.match(rec, /Callback host: <strong>evil\.example<\/strong>/);
   for (const [n, h] of Object.entries({ login, consent, verify, approve, msg, rec })) commonChecks(n, h);
@@ -72,25 +74,25 @@ test('auth pages keep fields and escape hostile values', () => {
 
 test('home, admin, clients, links, keys render forms, keep names, escape hostile data', () => {
   const devices = [{ device_id: 'd1"x', name: XSS, platform: XSS, online: true, paused: 1, last_seen: now, created_at: now }];
-  const home = homePage('https://relay.example', true, devices);
+  const home = homePage(urls, true, devices);
   assert.ok(home.includes(ESCAPED) && !home.includes(XSS));
   assert.match(home, /<aside class="sidebar">/);
-  assert.match(homePage('https://relay.example', false, []), /\/auth\/login\?returnTo=\//);
+  assert.match(homePage(urls, false, []), /\/auth\/login\?returnTo=%2F/);
 
-  const admin = adminPage('https://relay.example', devices, [{ ts: now, device: XSS, client: XSS, tool: XSS, ok: 0, ms: 3, error: XSS }], { total: 1, failed: 1, last24h: 1 });
+  const admin = adminPage(urls, devices, [{ ts: now, device: XSS, client: XSS, tool: XSS, ok: 0, ms: 3, error: XSS }], { total: 1, failed: 1, last24h: 1 });
   assert.ok(admin.includes(ESCAPED) && !admin.includes(XSS));
   for (const s of ['action="/admin/device"', 'name="device_id" value="d1&quot;x"', 'name="action" value="rename"', 'name="action" value="resume"', 'name="action" value="delete"', 'id="devices"', 'id="activity"', 'Recent MCP calls']) assert.ok(admin.includes(s), s);
 
-  const clients = clientsPage([{ client_id: 'c"1', name: XSS, redirect_uris: [XSS], hasSecret: false, created_at: now }],
+  const clients = clientsPage(urls.path, [{ client_id: 'c"1', name: XSS, redirect_uris: [XSS], hasSecret: false, created_at: now }],
     { authorizeUrl: 'https://r/authorize?a=1&b="2"', clientId: XSS, redirectUri: 'https://cb.example/x' }, { ok: false, message: XSS });
   assert.ok(!clients.includes(XSS));
   for (const s of ['action="/auth/clients/import"', 'name="authorization_url"', 'name="password" type="password"', 'name="trust" value="yes"', 'name="client_name"', 'action="/auth/clients/delete"', 'name="client_id" value="c&quot;1"', 'Callback host: <strong>cb.example</strong>']) assert.ok(clients.includes(s), s);
 
-  const links = connectionLinksPage([{ id: 'l1', name: XSS, mode: 'read', created_at: now, expires_at: now + 1e6 }], 'tok"en', { name: XSS, url: 'https://r/c/k"/mcp', expiresAt: now + 1e6 });
+  const links = connectionLinksPage(urls.path, [{ id: 'l1', name: XSS, mode: 'read', created_at: now, expires_at: now + 1e6 }], 'tok"en', { name: XSS, url: 'https://r/c/k"/mcp', expiresAt: now + 1e6 });
   assert.ok(!links.includes(XSS));
   for (const s of ['name="csrf" value="tok&quot;en"', 'name="mode"', 'name="days"', 'action="/auth/links"', 'action="/auth/links/revoke"', 'name="link_id" value="l1"', 'value="https://r/c/k&quot;/mcp"']) assert.ok(links.includes(s), s);
 
-  const keys = apiKeysPage([{ prefix: 'p"1', name: XSS, created_at: now, last_used: null }], { name: XSS, raw: 'brc_ak_"raw' });
+  const keys = apiKeysPage(urls.path, [{ prefix: 'p"1', name: XSS, created_at: now, last_used: null }], { name: XSS, raw: 'brc_ak_"raw' });
   assert.ok(!keys.includes(XSS));
   for (const s of ['action="/auth/apikeys"', 'name="name"', 'action="/auth/apikeys/revoke"', 'name="prefix" value="p&quot;1"', 'value="brc_ak_&quot;raw"']) assert.ok(keys.includes(s), s);
 
@@ -99,16 +101,16 @@ test('home, admin, clients, links, keys render forms, keep names, escape hostile
 
 test('skills, marketplace and plugin pages use the shell and escape data', () => {
   const skill = { id: XSS, name: XSS, description: XSS, source: XSS, files: { 'SKILL.md': XSS }, created_at: now, updated_at: now };
-  const skills = skillsPage({ skills: [skill], requests: [{ id: 'r"1', skill_id: XSS, client: XSS, reason: XSS, created_at: now, status: 'pending' }], prefill: XSS, error: XSS });
+  const skills = skillsPage(urls.path, { skills: [skill], requests: [{ id: 'r"1', skill_id: XSS, client: XSS, reason: XSS, created_at: now, status: 'pending' }], prefill: XSS, error: XSS });
   assert.ok(!skills.includes(XSS), 'skills page leaked raw markup');
   for (const s of ['action="/admin/skills/import"', 'name="markdown"', 'name="trust" value="yes"', 'action="/admin/skills/delete"', 'action="/admin/skills/reject"', '<aside class="sidebar">']) assert.ok(skills.includes(s), s);
   commonChecks('skills', skills);
 
-  const market = marketplacePage({ q: XSS, entries: [], registrySource: XSS, devices: [], selectedDevice: XSS, csrf: 'c' });
+  const market = marketplacePage(urls.path, { q: XSS, entries: [], registrySource: XSS, devices: [], selectedDevice: XSS, csrf: 'c' });
   assert.ok(!market.includes(XSS));
   assert.match(market, /<aside class="sidebar">/);
   commonChecks('market', market);
-  const res = installResultPage('Installed', [{ device: XSS, ok: false, message: XSS }], XSS);
+  const res = installResultPage(urls.path, 'Installed', [{ device: XSS, ok: false, message: XSS }], XSS);
   assert.ok(!res.includes(XSS));
   commonChecks('install result', res);
 });
