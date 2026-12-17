@@ -14,7 +14,7 @@ import express, { type Request, type Response, type NextFunction } from 'express
 import cookieParser from 'cookie-parser';
 import { createServer, type Server as HttpServer } from 'node:http';
 import { WebSocketServer } from 'ws';
-import { getOAuthProtectedResourceMetadataUrl, mcpAuthRouter } from '@modelcontextprotocol/sdk/server/auth/router.js';
+import { mcpAuthRouter } from '@modelcontextprotocol/sdk/server/auth/router.js';
 import { requireBearerAuth } from '@modelcontextprotocol/sdk/server/auth/middleware/bearerAuth.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import type { AuthInfo } from '@modelcontextprotocol/sdk/server/auth/types.js';
@@ -23,6 +23,7 @@ import { DeviceHub } from './device-hub.js';
 import { SqliteStore, verifyPassword, type ConnectionLinkRow } from './store/sqlite.js';
 import { parseAuthorizeRequest, approveCallback } from './auth/client-recovery.js';
 import { RelayOAuthProvider, SCOPES } from './auth/provider.js';
+import { ID_TOKEN_ALG, OPENID_SCOPE } from './auth/oidc.js';
 import { Sessions } from './auth/sessions.js';
 import { createMcpServer, liveTools } from './mcp/server.js';
 import * as pages from './pages/html.js';
@@ -102,12 +103,16 @@ export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) =
   const currentUser = (req: Request) => sessions.userId(req);
 
   /* ---------- OAuth ---------- */
+  const resourceServerUrl = new URL(urls.absolute('/mcp'));
+  const prmPath = '/.well-known/oauth-protected-resource/mcp';
   const provider = new RelayOAuthProvider({
     store,
-    currentUserId: (res) => sessions.userId(res.req),
+    session: (res) => sessions.session(res.req),
+    resource: resourceServerUrl.href,
     renderLogin: (res, returnTo) => res.redirect(urls.loginPath(returnTo)),
-    renderConsent: (res, pendingId, client, scopes) =>
-      res.type('html').send(pages.consentPage(urls.path, pendingId, client.client_name ?? client.client_id, client.redirect_uris?.[0] ?? '', scopes)),
+    renderConsent: (res, pendingId, client, params) =>
+      res.type('html').send(pages.consentPage(urls.path, pendingId, client.client_name ?? client.client_id, params.redirectUri, params.scopes ?? SCOPES,
+        params.scopes?.includes(OPENID_SCOPE) ? sessions.csrfToken(res.req) : undefined)),
     issuer: urls.base,
   });
 
@@ -123,20 +128,29 @@ export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) =
     grant_types_supported: ['authorization_code', 'refresh_token'],
     token_endpoint_auth_methods_supported: ['none', 'client_secret_post'],
     code_challenge_methods_supported: ['S256'],
-    scopes_supported: SCOPES,
+    scopes_supported: [...SCOPES, OPENID_SCOPE],
     authorization_response_iss_parameter_supported: true,
   };
-  const resourceServerUrl = new URL(urls.absolute('/mcp'));
   const protectedResourceMetadata = {
     resource: resourceServerUrl.href,
     authorization_servers: [urls.base],
     scopes_supported: SCOPES,
     resource_name: 'Better Remote Commander (BRC)',
   };
-  // Nginx maps the path-specific RFC 8414 and RFC 9728 discovery URLs to these handlers.
+  // Keep the existing discovery handlers for root deployments and legacy proxy mappings.
   app.get('/.well-known/oauth-authorization-server', (_req, res) => res.json(oauthMetadata));
-  app.get('/.well-known/oauth-protected-resource', (_req, res) => res.json(protectedResourceMetadata));
-  app.get('/.well-known/oauth-protected-resource/mcp', (_req, res) => res.json(protectedResourceMetadata));
+  app.get(['/.well-known/oauth-protected-resource', prmPath], (_req, res) => res.json(protectedResourceMetadata));
+  app.get('/.well-known/openid-configuration', (_req, res) => res.json({
+    ...oauthMetadata,
+    jwks_uri: urls.absolute('/auth/jwks'),
+    subject_types_supported: ['public'],
+    id_token_signing_alg_values_supported: [ID_TOKEN_ALG],
+    claims_supported: ['iss', 'sub', 'aud', 'iat', 'exp', 'auth_time', 'nonce'],
+    response_modes_supported: ['query'],
+    request_parameter_supported: false,
+    request_uri_parameter_supported: false,
+  }));
+  app.get('/auth/jwks', (_req, res) => res.json(provider.openIdTokens.jwks()));
 
   // An unknown client_id or unapproved callback gets a recovery screen instead of a bare JSON error.
   // Nothing is registered here: only a signed-in admin can approve it (see /auth/clients/import).
@@ -167,21 +181,29 @@ export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) =
   // Consent page re-entry after login (provider.authorize parked the request under `pending`).
   app.get('/auth/consent', (req, res) => {
     const pendingId = String(req.query.pending ?? '');
-    const p = provider.pending.get(pendingId);
+    const p = provider.pendingRequest(pendingId);
     if (!p) return res.status(400).type('html').send(pages.messagePage(urls.path, 'Expired', 'This authorization request has expired. Retry from your AI client.', false));
-    if (!currentUser(req)) return res.redirect(urls.loginPath(req.originalUrl));
-    res.type('html').send(pages.consentPage(urls.path, pendingId, p.client.client_name ?? p.client.client_id, p.params.redirectUri, p.params.scopes ?? SCOPES));
+    const session = sessions.session(req);
+    if (!session || (p.identity && session.authenticatedAt < p.identity.minAuthenticatedAt)) {
+      return res.redirect(urls.loginPath(req.originalUrl));
+    }
+    res.type('html').send(pages.consentPage(urls.path, pendingId, p.client.client_name ?? p.client.client_id, p.params.redirectUri, p.params.scopes ?? SCOPES,
+      p.identity ? sessions.csrfToken(req) : undefined));
   });
 
   app.post('/auth/consent', (req, res) => {
-    const userId = currentUser(req);
-    if (!userId) return res.status(401).type('html').send(pages.messagePage(urls.path, 'Not signed in', 'Sign in first.', false));
+    const session = sessions.session(req);
+    if (!session) return res.status(401).type('html').send(pages.messagePage(urls.path, 'Not signed in', 'Sign in first.', false));
     const pendingId = String(req.body.pending ?? '');
+    const pending = provider.pendingRequest(pendingId);
+    if (pending?.identity && (req.get('sec-fetch-site') === 'cross-site' || !sessions.verifyCsrf(req, req.body.csrf))) {
+      return res.status(403).type('html').send(pages.messagePage(urls.path, 'Request blocked', 'Reload the authorization page and try again.', false));
+    }
     if (req.body.decision !== 'allow') {
       const url = provider.denyCode(pendingId);
       return url ? res.redirect(url) : res.type('html').send(pages.messagePage(urls.path, 'Denied', 'Authorization denied.', false));
     }
-    try { res.redirect(provider.issueCode(pendingId, userId)); }
+    try { res.redirect(provider.issueCode(pendingId, session)); }
     catch { res.status(400).type('html').send(pages.messagePage(urls.path, 'Expired', 'This authorization request has expired. Retry from your AI client.', false)); }
   });
 
@@ -335,7 +357,7 @@ export function buildRelay(cfg: RelayConfig, log: (level: string, msg: string) =
   const bearer = requireBearerAuth({
     verifier: provider,
     requiredScopes: SCOPES,
-    resourceMetadataUrl: getOAuthProtectedResourceMetadataUrl(resourceServerUrl),
+    resourceMetadataUrl: urls.absolute(prmPath),
   });
 
   const handleMcp = async (req: Request, res: Response, userId: string, clientId: string, access: 'read' | 'full' = 'full') => {

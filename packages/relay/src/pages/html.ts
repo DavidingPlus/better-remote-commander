@@ -31,11 +31,11 @@ ${error ? `<p class="err" role="alert">${esc(error)}</p>` : ''}
 <div class="row"><button class="primary" type="submit">Sign in</button></div></form>`, 'auth');
 }
 
-export function consentPage(publicPath: PublicPath, pendingId: string, clientName: string, redirectUri: string, scopes: string[]): string {
+export function consentPage(publicPath: PublicPath, pendingId: string, clientName: string, redirectUri: string, scopes: string[], csrf?: string): string {
   return layout(publicPath, 'Authorize', `<h1>Authorize ${esc(clientName)}</h1>
-<p><strong>${esc(clientName)}</strong> wants to control your paired devices through this relay.</p>
+<p><strong>${esc(clientName)}</strong> requests the permissions listed below.</p>
 <p>Redirect: <code>${esc(redirectUri)}</code></p><p>Scopes: ${scopes.map((s) => `<code>${esc(s)}</code>`).join(' ')}</p>
-<form method="post" action="${esc(publicPath('/auth/consent'))}"><input type="hidden" name="pending" value="${esc(pendingId)}">
+<form method="post" action="${esc(publicPath('/auth/consent'))}"><input type="hidden" name="pending" value="${esc(pendingId)}">${csrf ? `<input type="hidden" name="csrf" value="${esc(csrf)}">` : ''}
 <div class="row"><button class="secondary" name="decision" value="deny">Deny</button><button class="primary" name="decision" value="allow">Allow</button></div></form>`, 'auth');
 }
 

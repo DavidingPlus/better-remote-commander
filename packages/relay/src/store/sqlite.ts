@@ -29,6 +29,8 @@ export function verifyPassword(pw: string, stored: string): boolean {
 export interface UserRow { id: string; username: string; password_hash: string; created_at: number }
 export interface ClientRow { client_id: string; client_secret: string | null; metadata: string; created_at: number }
 export interface AuthCodeRow { code: string; client_id: string; user_id: string; code_challenge: string; redirect_uri: string; scopes: string; resource: string | null; expires_at: number }
+export interface OpenIdCodeRow { nonce: string | null; authenticated_at: number }
+type RedeemedAuthCode = AuthCodeRow & { nonce: string | null; authenticated_at: number | null };
 export interface TokenRow { token_hash: string; kind: 'access' | 'refresh'; client_id: string; user_id: string; scopes: string; resource: string | null; expires_at: number | null; created_at: number; revoked: number }
 export interface DeviceRow { device_id: string; user_id: string; name: string; token_hash: string; platform: string | null; created_at: number; last_seen: number | null; paused: number }
 export interface DeviceCodeRow { device_code: string; user_code: string; client_name: string; user_id: string | null; approved: number; denied: number; device_id: string | null; expires_at: number; created_at: number }
@@ -38,6 +40,8 @@ const SCHEMA = `
 CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY, username TEXT UNIQUE NOT NULL, password_hash TEXT NOT NULL, created_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS oauth_clients (client_id TEXT PRIMARY KEY, client_secret TEXT, metadata TEXT NOT NULL, created_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS auth_codes (code TEXT PRIMARY KEY, client_id TEXT NOT NULL, user_id TEXT NOT NULL, code_challenge TEXT NOT NULL, redirect_uri TEXT NOT NULL, scopes TEXT NOT NULL, resource TEXT, expires_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS oidc_signing_keys (issuer TEXT PRIMARY KEY, private_key TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS oidc_codes (code TEXT PRIMARY KEY REFERENCES auth_codes(code) ON DELETE CASCADE, nonce TEXT, authenticated_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS tokens (token_hash TEXT PRIMARY KEY, kind TEXT NOT NULL, client_id TEXT NOT NULL, user_id TEXT NOT NULL, scopes TEXT NOT NULL, resource TEXT, expires_at INTEGER, created_at INTEGER NOT NULL, revoked INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS devices (device_id TEXT PRIMARY KEY, user_id TEXT NOT NULL, name TEXT NOT NULL, token_hash TEXT UNIQUE NOT NULL, platform TEXT, created_at INTEGER NOT NULL, last_seen INTEGER, paused INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS device_codes (device_code TEXT PRIMARY KEY, user_code TEXT UNIQUE NOT NULL, client_name TEXT NOT NULL, user_id TEXT, approved INTEGER NOT NULL DEFAULT 0, denied INTEGER NOT NULL DEFAULT 0, device_id TEXT, expires_at INTEGER NOT NULL, created_at INTEGER NOT NULL);
@@ -100,18 +104,43 @@ export class SqliteStore {
   }
 
   /* ---------- auth codes ---------- */
-  insertAuthCode(row: AuthCodeRow): void {
-    this.db.prepare('INSERT INTO auth_codes VALUES (?,?,?,?,?,?,?,?)')
-      .run(row.code, row.client_id, row.user_id, row.code_challenge, row.redirect_uri, row.scopes, row.resource, row.expires_at);
+  insertAuthCode(row: AuthCodeRow, identity?: OpenIdCodeRow): void {
+    this.db.exec('BEGIN');
+    try {
+      this.db.prepare('INSERT INTO auth_codes VALUES (?,?,?,?,?,?,?,?)')
+        .run(row.code, row.client_id, row.user_id, row.code_challenge, row.redirect_uri, row.scopes, row.resource, row.expires_at);
+      if (identity) this.db.prepare('INSERT INTO oidc_codes VALUES (?, ?, ?)').run(row.code, identity.nonce, identity.authenticated_at);
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
   }
-  takeAuthCode(code: string): AuthCodeRow | undefined {
-    const row = this.db.prepare('SELECT * FROM auth_codes WHERE code = ?').get(code) as AuthCodeRow | undefined;
-    if (row) this.db.prepare('DELETE FROM auth_codes WHERE code = ?').run(code);
-    return row && row.expires_at > Date.now() ? row : undefined;
+  takeAuthCode(code: string, clientId: string): RedeemedAuthCode | undefined {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const row = this.db.prepare(`SELECT a.*, o.nonce, o.authenticated_at FROM auth_codes AS a
+        LEFT JOIN oidc_codes AS o USING (code) WHERE a.code = ? AND a.client_id = ?`).get(code, clientId) as RedeemedAuthCode | undefined;
+      if (row) this.db.prepare('DELETE FROM auth_codes WHERE code = ?').run(code);
+      this.db.exec('COMMIT');
+      return row && row.expires_at > Date.now() ? row : undefined;
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
   }
   peekAuthCode(code: string): AuthCodeRow | undefined {
     const row = this.db.prepare('SELECT * FROM auth_codes WHERE code = ?').get(code) as AuthCodeRow | undefined;
     return row && row.expires_at > Date.now() ? row : undefined;
+  }
+
+  // The first signer for an issuer wins if two processes open the same database.
+  oidcSigningKey(issuer: string, generate: () => string): string {
+    const select = this.db.prepare('SELECT private_key FROM oidc_signing_keys WHERE issuer = ?');
+    const existing = select.get(issuer)?.private_key;
+    if (typeof existing === 'string') return existing;
+    this.db.prepare('INSERT OR IGNORE INTO oidc_signing_keys VALUES (?, ?)').run(issuer, generate());
+    return select.get(issuer)!.private_key as string;
   }
 
   /* ---------- tokens ---------- */

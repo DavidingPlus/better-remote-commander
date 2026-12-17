@@ -53,6 +53,10 @@ export class Sessions {
   }
 
   userId(req: Request): string | null {
+    return this.session(req)?.userId ?? null;
+  }
+
+  session(req: Request): { userId: string; authenticatedAt: number } | null {
     const raw = req.cookies?.[this.cookieName] as string | undefined;
     if (!raw) return null;
     const [userId, exp, sig] = raw.split('.');
@@ -60,7 +64,8 @@ export class Sessions {
     const expected = this.sign(`${userId}.${exp}`);
     const a = Buffer.from(sig), b = Buffer.from(expected);
     if (a.length !== b.length || !timingSafeEqual(a, b)) return null;
-    if (Number(exp) < Date.now()) return null;
-    return userId;
+    const expiresAt = Number(exp);
+    if (!Number.isSafeInteger(expiresAt) || expiresAt < Date.now()) return null;
+    return { userId, authenticatedAt: expiresAt - TTL_MS };
   }
 }
